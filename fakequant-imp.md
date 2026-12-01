@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | Per-Group FP8 | `fake_quant_fp8(x, 32)` | E4M3FN 元素，每组动态 BF16 scale。 |
 | MXFP8 | `fake_quant_mxfp8(x)` | 每 32 个元素共用 E8M0 scale。 |
-| HiF8 | `fake_quant_hif8(x, scale=8.0)` | 固定 per-tensor scale。 |
+| HiF8 | `fake_quant_hif8(x)` | 固定 per-tensor scale，默认 `1.0`。 |
 | Per-Group FP4 | `fake_quant_fp4(x, 32)` | 默认每组动态 BF16 scale，按 C7 求 scale。 |
 | MXFP4 | `fake_quant_mxfp4(x)` | E2M1 元素，每 32 个元素共用 E8M0 scale。 |
 | HiF4 | `fake_quant_hif4(x)` | 每 64 个元素共享 E6M2 基础 scale 和两级局部缩放。 |
@@ -40,7 +40,24 @@ def fake_quant_fp8(x, group_size=32, *, scale_dtype=torch.bfloat16):
 
 ## MXFP8
 
-每 32 个元素共享一个 E8M0 scale。按 OCP MX v1.0 §6.3，scale 取组内最大幅值所处的 2 的幂，除以元素格式支持的最大 2 的幂。例如 E4M3FN 的最大有限值为 448，公式里用 256。scale 指数裁到 `[-127, 127]`，全零组取 scale 1。[OCP MX v1.0 §5.4、§6.3](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/)
+每 32 个元素共享一个 E8M0 scale。对于含非零值的块，下面采用 OCP MX v1.0 §6.3 的基础转换规则。 [OCP MX v1.0 §5.4、§6.3](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf/)
+
+1. 找到 Block 内最大绝对值。
+2. 找到不超过该最大绝对值的最大 2 的整数次幂。
+3. 除以 FP8 Element 格式中能够表示的最大 2 的整数次幂，得到 Block Scale。
+4. 将原始数据除以 Scale，裁到目标 FP8 的有限范围，再转换成 FP8。
+
+Scale 的计算公式如下。
+
+$$
+\begin{aligned}
+A_{\max} &= \max_{i=1}^{32}|x_i| \\
+P &= 2^{\lfloor \log_2(A_{\max}) \rfloor} \\
+\mathrm{Scale} &= \frac{P}{P_{\max,2}}
+\end{aligned}
+$$
+
+其中 $P_{\max,2}$ 是元素格式能表示的最大 2 的整数次幂。以 E4M3FN 为例，最大有限值为 448，因此 $P_{\max,2} = 2^{\lfloor \log_2(448) \rfloor} = 256$。示例将 scale 的指数裁到 E8M0 的 `[-127, 127]` 范围内，全零组约定取 scale 1。OCP 规范也允许其他转换算法。
 
 ```python
 import math
@@ -55,11 +72,18 @@ def fake_quant_mxfp8(x, *, fp8_dtype=torch.float8_e4m3fn):
 
     pad = (-x.shape[-1]) % 32
     blocks = F.pad(x.float(), (0, pad)).unflatten(-1, (-1, 32))
-    bound = torch.finfo(fp8_dtype).max
+    bound = torch.finfo(fp8_dtype).max  # E4M3FN 为 448，E5M2 为 57344。
     amax = blocks.abs().amax(dim=-1, keepdim=True)
+
+    # 对 amax > 0，frexp 返回的指数减 1 就是 floor(log2(amax))。
     _, exponent = torch.frexp(amax)
+    exponent = exponent - 1
+    # floor(log2(bound)) 是元素可表示的最大 2 的幂的指数。
     element_exp = math.frexp(bound)[1] - 1
-    scale_exp = (exponent - 1 - element_exp).clamp(-127, 127)
+
+    # 两个 2 的幂相除，对应指数相减。
+    scale_exp = (exponent - element_exp).clamp(-127, 127)
+    # 全零组显式取 scale 1，反量化结果仍为零。
     scale = torch.where(amax > 0, torch.exp2(scale_exp.float()), 1.0)
 
     quantized = (blocks / scale).clamp(-bound, bound).to(fp8_dtype).float()
@@ -77,7 +101,7 @@ import math
 import torch
 
 
-def fake_quant_hif8(x, scale=8.0):
+def fake_quant_hif8(x, scale=1.0):
     if not math.isfinite(scale) or scale <= 0:
         raise ValueError("scale must be finite and positive")
     normalized = x.float() / scale
@@ -89,6 +113,7 @@ def fake_quant_hif8(x, scale=8.0):
                        torch.where(abs_exp <= 7, 2.0,
                                    torch.where(abs_exp <= 15, 1.0, 0.0)))
     step = torch.exp2(exponent - bits)
+    # 幅值舍入到最近整数刻度，中点取较大刻度。恢复符号后，中点远离零。
     rounded = (torch.floor(magnitude / step + 0.5) * step).clamp(max=32768.0)
     return (normalized.sign() * rounded * scale).to(x.dtype)
 ```
@@ -142,12 +167,14 @@ def fake_quant_mxfp4(x):
     blocks = F.pad(x.float(), (0, pad)).unflatten(-1, (-1, 32))
     amax = blocks.abs().amax(dim=-1, keepdim=True)
     _, exponent = torch.frexp(amax)
+    # 对 amax > 0，exponent - 1 等于 floor(log2(amax))。E2M1 的最大 2 的幂是 2**2。
     scale_exp = (exponent - 1 - 2).clamp(-127, 127)
     scale = torch.where(amax > 0, torch.exp2(scale_exp.float()), 1.0)
 
     normalized = blocks / scale
     magnitude = normalized.abs().clamp(max=6.0)
     _, exponent = torch.frexp(magnitude)
+    # E2M1 的最小正规数为 1（指数为 0）。低于 1 的幅值沿用 0.5 的步长，所以clamp(min=0)
     step = torch.exp2((exponent - 1).clamp(min=0).float() - 1)
     rounded = torch.round(magnitude / step) * step
     restored = normalized.sign() * rounded.clamp(max=6.0) * scale
