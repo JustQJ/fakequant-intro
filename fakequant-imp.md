@@ -156,9 +156,11 @@ def fake_quant_mxfp4(x):
 
 ## HiF4
 
-把每 64 个特征拆成 `[8, 2, 4]`。先用这 64 个值的 `amax/7` 求基础 scale，再把它舍入到 unsigned E6M2。每 8 个值合用一档局部倍率，每 4 个值再合用一档，倍率各是 1 或 2。S1P2 元素按 0.25 步长舍入，幅值最多 1.75，因此最大局部幅值是 `2 × 2 × 1.75 = 7`。
+三级scale，第一级是 E6M2，第二级是 E1，第三级也是 E1，最后是fp4的数 S1P2。
 
-两级局部倍率的阈值分别为 4 和 2。示例模拟 BF16 的乘法结果、E6M2 舍入和 BF16 倒数。E6M2 基础 scale 裁到 `[2**-48, 1.5 * 2**15]`，全零组也有正 scale。[HiFloat4 白皮书](https://hifloat.gccorg.com/docs/en/hifloat4/white_paper/hifloat4_format_for_language_model_inference.html)
+每 64 个特征拆成 `[8, 2, 4]`。用组内最大幅值乘 BF16 的 `1/7`，再按最近偶数舍入并饱和到 unsigned E6M2。每 8 个值合用一档局部倍率，每 4 个值再合用一档，倍率各为 1 或 2。S1P2 元素的步长为 0.25，幅值最多 1.75，因此最大局部幅值为 `2 × 2 × 1.75 = 7`。 [HiFloat4 白皮书](https://hifloat.gccorg.com/docs/en/hifloat4/white_paper/hifloat4_format_for_language_model_inference.html)
+
+这段参考代码按 CANN 尾轴实现的顺序计算。先取 E6M2 scale 的 BF16 倒数，再用 BF16 的乘法结果判断局部倍率和归一化元素。E1M2 元素按最近偶数舍入。反量化同样用 BF16 乘法，最后转回输入 dtype。FP32 输入按 BF16 计算路径模拟。 [量化内核](https://gitcode.com/cann/ops-nn/blob/3545e2ce7b73662fe45cfc9f5b4dffd8bccfd93c/quant/dynamic_hi_f4_quant/op_kernel/arch35/dynamic_hi_f4_quant_tail_axis.h#L365) · [反量化内核](https://gitcode.com/cann/ops-nn/blob/3545e2ce7b73662fe45cfc9f5b4dffd8bccfd93c/quant/anti_hi_f4_quant/op_kernel/arch35/anti_hi_f4_quant_tail.h#L214)
 
 ```python
 import torch
@@ -166,27 +168,44 @@ import torch.nn.functional as F
 
 
 def fake_quant_hif4(x):
+    threshold8, threshold4 = (4.0, 2.0)
+
     pad = (-x.shape[-1]) % 64
-    blocks = F.pad(x.float(), (0, pad)).unflatten(-1, (-1, 64))
-    blocks = blocks.unflatten(-1, (8, 2, 4))
-    peak4 = blocks.abs().amax(dim=-1, keepdim=True)
+
+    # 把最后一维每 64 个元素分成 8 个 8 元素组，每组再分成两个 4 元素组。
+    blocks = F.pad(x, (0, pad)).unflatten(-1, (-1, 8, 2, 4))
+
+    # 4 个元素的最大幅值，用于计算第三级 scale。
+    peak4 = blocks.abs().amax(dim=-1, keepdim=True).to(torch.bfloat16)
+    # 8 个元素的最大幅值，用于计算第二级 scale。
     peak8 = peak4.amax(dim=-2, keepdim=True)
+    # 64 个元素的最大幅值，用于计算第一级 scale。
     peak64 = peak8.amax(dim=-3, keepdim=True)
 
-    # 模拟 BF16 下使用 1/7 倒数乘法。
-    div7 = torch.full_like(peak64, 1.0 / 7, dtype=torch.bfloat16).float()
-    base = (peak64 * div7).to(torch.bfloat16).float()
-    base = base.clamp(2.0**-48, 1.5 * 2.0**15)
+    # 两级局部倍率与 S1P2 元素合起来的最大幅值是 2 × 2 × 1.75 = 7。
+    div7 = torch.full_like(peak64, 1.0 / 7)
+    # 第一级 scale 舍入到 E6M2 网格，取其 BF16 倒数。
+    base = (peak64 * div7).clamp(2.0**-48, 1.5 * 2.0**15)
     _, exponent = torch.frexp(base)
-    step = torch.exp2(exponent.float() - 3)
-    base = (torch.round(base / step) * step).clamp(max=1.5 * 2.0**15)
-    reciprocal = base.reciprocal().to(torch.bfloat16).float()
+    # frexp 返回 e + 1。E6M2 有 2 位尾数，步长为 2**(e - 2)。
+    step = torch.exp2(exponent.to(base.dtype) - 3)
+    base = torch.round(base / step) * step
+    reciprocal = base.reciprocal()
 
-    scale8 = torch.where(peak8 * reciprocal >= 4.0, 2.0, 1.0)
-    scale4 = torch.where(peak4 * reciprocal / scale8 >= 2.0, 2.0, 1.0)
-    units = blocks.abs() * reciprocal / scale8 / scale4 * 4.0
-    mantissa = torch.floor(units + 0.5).clamp(max=7.0) * 0.25
-    restored = blocks.sign() * mantissa * base * scale8 * scale4
+    # 8 元素组的归一化峰值达到 4 时，第二级倍率取 2，否则取 1。
+    inv8 = torch.where(peak8 * reciprocal >= threshold8, 0.5, 1.0).to(torch.bfloat16)
+    peak4_normalized = (peak4 * reciprocal) * inv8
+    # 应用第二级倍率的倒数后，4 元素组的峰值达到 2 时，第三级倍率取 2，否则取 1。
+    inv4 = torch.where(peak4_normalized >= threshold4, 0.5, 1.0).to(torch.bfloat16)
+    inv_local = inv8 * inv4
+    # 用基础 scale 和两级局部倍率的倒数归一化元素。
+    normalized = blocks.to(torch.bfloat16) * (inv_local * reciprocal)
+    # 乘 4 换算成 0.25 的刻度，舍入到最近整数（中点取偶数），再裁到 [-7, 7]。
+    code = torch.round(normalized * 4.0).clamp(-7, 7)
+    quantized = code * 0.25
+    # 乘回三级 scale，得到反量化值。
+    dequant_scale = base * inv_local.reciprocal()
+    restored = quantized * dequant_scale
     return restored.flatten(-4)[..., :x.shape[-1]].to(x.dtype)
 ```
 
